@@ -126,6 +126,7 @@ jobs:
           if [ -f tabs_cache.json ]; then git add tabs_cache.json; fi
           if [ -f fire_seen.json ]; then git add fire_seen.json; fi
           if [ -f alert_sent.json ]; then git add alert_sent.json; fi
+          if [ -f monthly_rankings.json ]; then git add monthly_rankings.json; fi
           TAG="${{ github.event.inputs.month_tag }}"
           [ -z "$TAG" ] && TAG="자동갱신"
           git diff --staged --quiet || git commit -m "chore: [$TAG] 광고 아카이브 업데이트 $(TZ='Asia/Seoul' date +'%Y-%m-%d %H:%M KST')"
