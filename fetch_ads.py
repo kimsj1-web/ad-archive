@@ -11,6 +11,7 @@ MONTH_TAG     = os.environ.get("MONTH_TAG", "")
 DATE_START    = os.environ.get("DATE_START", "")
 DATE_STOP     = os.environ.get("DATE_STOP", "")
 MEDIA_MODE    = os.environ.get("MEDIA_MODE", "all")  # image / video / all
+BACKFILL      = os.environ.get("BACKFILL", "")       # 과거 월 순위 백필 (예: 26.07~26.11). 있으면 순위 백필만 수행
 SLACK_BOT_TOKEN   = os.environ.get("SLACK_BOT_TOKEN", "")   # 새 불씨 슬랙 알림 (Bot Token, 없으면 알림 생략)
 # 알림 DM 받을 유저 ID 목록 (콤마 구분, 예: "U01ABC,U02DEF"). 비어있으면 알림 생략
 SLACK_DM_USER_IDS = [u.strip() for u in os.environ.get("SLACK_DM_USER_IDS", "").split(",") if u.strip()]
@@ -662,46 +663,10 @@ def collect_rankings():
     # ── 이번 달 순위를 월별 누적 저장소에 반영 ((가): 지난 달 확정 + 이번 달 덮어쓰기) ──
     cur_tag = _cur_month_tag()
     monthly = upsert_monthly_ranking(month_ads, f"{m_start} ~ {m_stop}")
-    month_tags = sorted(monthly.keys(), key=month_index, reverse=True)
-
-    def _strip(ads, local_video=True):
-        # HTML로 내보낼 땐 원자료(_spend 등) 제거해 용량 절약.
-        # local_video=False면 로컬 영상 경로 제거 → 메타 링크(permalink)로만 재생(용량 관리).
-        drop = ("_spend", "_clicks", "_link", "_purch")
-        out = []
-        for a in ads:
-            d = {k: v for k, v in a.items() if k not in drop}
-            if not local_video:
-                d["video_url"] = ""
-            out.append(d)
-        return out
-
-    # 월별: 이번 달만 로컬 영상 보관, 과거 달은 메타 링크로 재생
-    months_out = {t: {"label": monthly[t]["label"],
-                      "ads": _strip(monthly[t]["ads"], local_video=(t == cur_tag))}
-                  for t in month_tags}
-
-    def _best(n):
-        tags = month_tags[:n]
-        ads = _aggregate_best([monthly[t] for t in tags])
-        for a in ads:
-            a["video_url"] = ""   # 베스트는 과거 혼합 → 로컬 영상 미참조, permalink로만 재생
-        if tags:
-            lo, hi = tags[-1], tags[0]
-            label = (f"{hi} · 소재별 합산" if lo == hi else f"{lo} ~ {hi} · 소재별 합산")
-        else:
-            label = "데이터 없음"
-        return {"label": label, "ads": ads}
-
-    print(f"  → 월별 보관 {len(month_tags)}개월({', '.join(month_tags)}) · 베스트3/6 계산 완료")
-    return {
-        "week":          {"label": f"{w_start} ~ {w_stop}", "ads": week_ads},
-        "current_month": cur_tag,
-        "month_tags":    month_tags,
-        "months":        months_out,
-        "best3":         _best(3),
-        "best6":         _best(6),
-    }
+    week_entry = {"label": f"{w_start} ~ {w_stop}", "ads": week_ads}
+    payload = _assemble_rankings(monthly, cur_tag, week_entry)
+    print(f"  → 월별 보관 {len(payload['month_tags'])}개월({', '.join(payload['month_tags'])}) · 베스트3/6 계산 완료")
+    return payload
 
 # ── 누적 아카이브 로드/저장 ───────────────────────────────────────────────────
 def load_archive():
@@ -765,6 +730,168 @@ def upsert_monthly_ranking(month_ads, month_label):
 
     save_monthly_rankings(data)
     return data
+
+def _month_date_range(tag):
+    """'YY.MM' → (그 달 1일, 그 달 말일) 'YYYY-MM-DD' 문자열."""
+    yy, mm = tag.split(".")
+    year, month = 2000 + int(yy), int(mm)
+    start = datetime(year, month, 1)
+    nxt = datetime(year + 1, 1, 1) if month == 12 else datetime(year, month + 1, 1)
+    end = nxt - timedelta(days=1)
+    return start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
+
+def compute_month_ranking(m_start, m_stop, with_media=True):
+    """임의 기간(보통 한 달)의 F_I/F_V 순위를 광고명 단위로 집계해 ads 리스트 반환.
+    collect_rankings의 월간 집계 로직과 동일하되 기간을 인자로 받음.
+    with_media=True면 순위 등장 광고의 썸네일(.jpg)만 받고, 영상은 메타 링크로 연결(로컬 미저장)."""
+    active = fetch_account_active_ads(m_start, m_stop)
+    name_to_ids = {}
+    for r in active:
+        name = r.get("ad_name", "")
+        if ("F_I" not in name) and ("F_V" not in name):
+            continue
+        if float(r.get("spend", 0)) <= 0:
+            continue
+        name_to_ids.setdefault(name, []).append(r.get("ad_id", ""))
+
+    month_ads = []
+    for name, ad_ids in name_to_ids.items():
+        m = {"spend": 0.0, "clicks": 0.0, "link": 0.0, "purch": 0.0}
+        for ad_id in ad_ids:
+            for d in fetch_ad_daily_rows(ad_id, m_start, m_stop):
+                sp = float(d.get("spend", 0))
+                cl = float(d.get("clicks", 0))
+                lk = float(d.get("inline_link_clicks", 0))
+                pu = 0.0
+                for a in d.get("actions", []):
+                    if a.get("action_type") == "purchase":
+                        pu += float(a.get("value", 0))
+                m["spend"] += sp; m["clicks"] += cl; m["link"] += lk; m["purch"] += pu
+        if m["spend"] > 0:
+            month_ads.append(_rank_entry(name, m))
+
+    if with_media:
+        visible = _rank_visible_names(month_ads)
+        for a in month_ads:
+            a.setdefault("image_url", ""); a.setdefault("is_video", False)
+            a.setdefault("video_url", ""); a.setdefault("video_permalink", "")
+        media_map = {}
+        for name in visible:
+            ad_ids = name_to_ids.get(name, [])
+            if not ad_ids:
+                continue
+            is_video = ("F_V" in name) or ("릴스" in name)
+            try:
+                creative_id = fetch_ad_creative_id(ad_ids[0])
+                media = fetch_creative_media(creative_id, "video" if is_video else "image")
+                local_img = download_media(media["image_url"], safe_filename(name, "rank", "jpg"))
+                media_map[name] = {
+                    "image_url": local_img if local_img else media["image_url"],
+                    "is_video":  is_video,
+                    "video_url": "",   # 과거 월: 로컬 영상 저장 안 함 → permalink로 재생
+                    "video_permalink": media.get("video_permalink", ""),
+                }
+            except Exception as e:
+                print(f"    ⚠️  썸네일 수집 실패({name[:24]}): {e}")
+        for a in month_ads:
+            mm = media_map.get(a["name"], {})
+            a["image_url"]       = mm.get("image_url", "")
+            a["is_video"]        = mm.get("is_video", False)
+            a["video_url"]       = mm.get("video_url", "")
+            a["video_permalink"] = mm.get("video_permalink", "")
+    return month_ads
+
+def _assemble_rankings(monthly, cur_tag, week_entry):
+    """월별 저장소(monthly dict) + 주간(week_entry)으로 순위 페이로드 조립.
+    months/best3/best6/month_tags/current_month를 만들어 반환. collect_rankings·백필 공용."""
+    month_tags = sorted(monthly.keys(), key=month_index, reverse=True)
+
+    def _strip(ads, local_video=True):
+        drop = ("_spend", "_clicks", "_link", "_purch")
+        out = []
+        for a in ads:
+            d = {k: v for k, v in a.items() if k not in drop}
+            if not local_video:
+                d["video_url"] = ""
+            out.append(d)
+        return out
+
+    # 월별: 이번 달만 로컬 영상 보관, 과거 달은 메타 링크로 재생
+    months_out = {t: {"label": monthly[t]["label"],
+                      "ads": _strip(monthly[t]["ads"], local_video=(t == cur_tag))}
+                  for t in month_tags}
+
+    def _best(n):
+        tags = month_tags[:n]
+        ads = _aggregate_best([monthly[t] for t in tags])
+        for a in ads:
+            a["video_url"] = ""   # 베스트는 과거 혼합 → permalink로만 재생
+        if tags:
+            lo, hi = tags[-1], tags[0]
+            label = (f"{hi} · 소재별 합산" if lo == hi else f"{lo} ~ {hi} · 소재별 합산")
+        else:
+            label = "데이터 없음"
+        return {"label": label, "ads": ads}
+
+    return {
+        "week":          week_entry,
+        "current_month": cur_tag,
+        "month_tags":    month_tags,
+        "months":        months_out,
+        "best3":         _best(3),
+        "best6":         _best(6),
+    }
+
+def _build_rankings_from_store(cached_rankings):
+    """백필 후: 월별 저장소를 다시 읽어 months/best3/best6를 새로 조립.
+    주간(week)과 current_month는 마지막 정기 실행 캐시값을 그대로 사용(백필은 과거 월만 건드림)."""
+    cached = cached_rankings or {}
+    week_entry = cached.get("week", {"label": "", "ads": []})
+    cur_tag = cached.get("current_month") or _cur_month_tag()
+    monthly = load_monthly_rankings()
+    return _assemble_rankings(monthly, cur_tag, week_entry)
+
+def backfill_monthly_rankings(spec):
+    """과거 월 순위를 재집계해 monthly_rankings.json에 채워넣음 (일회성 백필).
+    spec: 'YY.MM' 단일 또는 'YY.MM~YY.MM' 범위. 현재 달 이후는 건너뜀.
+    각 달은 finalized=True로 저장. 보관은 최근 MONTHLY_RANK_KEEP개월."""
+    spec = (spec or "").strip()
+    if "~" in spec:
+        a, b = [s.strip() for s in spec.split("~", 1)]
+        lo, hi = sorted([a, b], key=month_index)
+        tags = []
+        i = month_index(lo)
+        while i <= month_index(hi):
+            y, mo = divmod(i, 12)
+            tags.append(f"{y % 100:02d}.{mo + 1:02d}")
+            i += 1
+    else:
+        tags = [spec] if spec else []
+
+    cur_idx = month_index(_cur_month_tag())
+    tags = [t for t in tags if month_index(t) < cur_idx]   # 과거 달만
+    if not tags:
+        print("ℹ️  백필 대상 과거 월이 없음 (현재 달 이후는 제외)")
+        return
+
+    print(f"🗂️  순위 백필 시작: {', '.join(tags)}")
+    data = load_monthly_rankings()
+    for tag in tags:
+        m_start, m_stop = _month_date_range(tag)
+        print(f"  📆 {tag} ({m_start}~{m_stop}) 집계 중…")
+        try:
+            ads = compute_month_ranking(m_start, m_stop, with_media=True)
+        except Exception as e:
+            print(f"  ⚠️  {tag} 집계 실패 → 건너뜀: {e}")
+            continue
+        data[tag] = {"label": f"{m_start} ~ {m_stop}", "finalized": True, "ads": ads}
+        print(f"  ✅ {tag} 저장 ({len(ads)}개 소재)")
+
+    # 보관 N개월만 유지
+    keep_tags = sorted(data.keys(), key=month_index, reverse=True)[:MONTHLY_RANK_KEEP]
+    data = {t: data[t] for t in keep_tags}
+    save_monthly_rankings(data)
+    print(f"  → 백필 완료. 현재 보관: {', '.join(sorted(data.keys(), key=month_index, reverse=True))}")
 
 TABS_CACHE = "tabs_cache.json"
 
@@ -1983,6 +2110,29 @@ def cleanup_videos(merged, daily_ads=None, rankings=None):
     return merged
 
 def main():
+    # ── (일회성) 과거 월 순위 백필 전용 모드 ──
+    # BACKFILL이 지정되면 아카이브/일광고비는 건드리지 않고 순위 백필만 하고 종료.
+    # 그 뒤 HTML을 다시 그려 저장된 월/베스트가 사이트에 반영되게 함.
+    if BACKFILL:
+        print(f"🗂️  백필 모드: {BACKFILL}")
+        backfill_monthly_rankings(BACKFILL)
+        # 백필 결과를 사이트에 반영: 마지막 캐시(일광고비·주간순위)와 합쳐 HTML 재생성
+        cache = load_tabs_cache()
+        daily_ads = cache.get("daily_ads", [])
+        d_start   = cache.get("daily_start", "")
+        d_stop    = cache.get("daily_stop", "")
+        rankings  = _build_rankings_from_store(cache.get("rankings"))
+        try:
+            merged = load_archive()
+            html = build_html(merged, daily_ads, d_start, d_stop, rankings)
+            with open("index.html", "w", encoding="utf-8") as f:
+                f.write(html)
+            print("  ✅ 백필 반영 HTML 재생성 완료")
+        except Exception as e:
+            print(f"  ⚠️  백필 HTML 재생성 실패: {e}")
+        print("백필 완료 → 종료")
+        return
+
     existing = load_archive()
     print(f"기존 아카이브 {len(existing)}개")
     merged = existing
