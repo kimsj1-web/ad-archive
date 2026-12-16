@@ -19,6 +19,10 @@ on:
   # ── 수동 실행: 과거 월 아카이빙 등 특정 월 지정용 ──
   workflow_dispatch:
     inputs:
+      backfill:
+        description: "과거 월 순위 백필 (예: 26.07~26.11) — 입력 시 순위 백필만 수행하고 종료. 일회성."
+        required: false
+        default: ""
       month_tag:
         description: "월 태그 (예: 26.05) 또는 범위 (예: 26.01~26.05, 최신 달부터 자동 진행) — 비우면 일광고비·순위 탭만 갱신"
         required: false
@@ -45,7 +49,7 @@ jobs:
 
     steps:
       - name: 저장소 체크아웃
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: 최신 상태로 동기화
         # concurrency로 대기했다 실행될 때, 앞 실행이 방금 커밋한 기록(alert_sent.json 등)을
@@ -82,7 +86,7 @@ jobs:
 
       - name: Python 설치
         if: steps.skipcheck.outputs.skip != 'yes'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
@@ -110,6 +114,7 @@ jobs:
           META_AD_ACCOUNT_ID: ${{ secrets.META_AD_ACCOUNT_ID }}
           SLACK_BOT_TOKEN: ${{ secrets.SLACK_BOT_TOKEN }}
           SLACK_DM_USER_IDS: ${{ secrets.SLACK_DM_USER_IDS }}
+          BACKFILL: ${{ github.event.inputs.backfill }}
           MONTH_TAG: ${{ github.event.inputs.month_tag }}
           MEDIA_MODE: ${{ github.event.inputs.media_mode }}
           DATE_START: ${{ github.event.inputs.date_start }}
