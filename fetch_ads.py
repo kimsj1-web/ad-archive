@@ -1,6 +1,7 @@
 import os
 import json
 import time
+import re
 import requests
 from datetime import datetime, timedelta, timezone
 
@@ -989,6 +990,39 @@ def get_product(name):
     if "제과" in name:
         return "제과"
     return "기타"
+
+# ── 제품코드 → 한글 제품명 매핑 (슬랙 알림용) ────────────────────────────────
+# product_codes.json: '제품코드확인용(실시간)' 시트의 기존/NEW 코드 → 한글제품명(라라스윗 제거) 맵.
+# 엑셀이 갱신되면 그 시트에서 다시 생성해 교체하면 됨(코드 수정 불필요).
+PRODUCT_CODES_FILE = "product_codes.json"
+
+# 시트 코드와 광고명 코드가 어긋나는 예외만 수동 보정(시트 재생성해도 유지됨).
+#  - PT떡: 영상 광고 코드(이미지는 PT초떡). 시트엔 PT초떡만 있어 영상 쪽이 누락 → 찹쌀떡으로 연결
+PRODUCT_CODE_ALIASES = {
+    "PT떡": "프렌치 생초코 모찌 파인트",
+}
+
+def _load_product_codes():
+    m = {}
+    if os.path.exists(PRODUCT_CODES_FILE):
+        try:
+            with open(PRODUCT_CODES_FILE, "r", encoding="utf-8") as f:
+                m = json.load(f)
+        except Exception as e:
+            print(f"  ⚠️  제품코드 맵 로드 실패: {e}")
+    m.update(PRODUCT_CODE_ALIASES)   # 별칭이 시트값을 덮어씀(의도된 보정)
+    return m
+
+_PRODUCT_CODE_MAP = _load_product_codes()
+
+def get_product_name(ad_name):
+    """광고명에서 제품코드(F_I_/F_V_ 다음 토큰)를 뽑아 한글 제품명 반환.
+    매핑에 없으면 None. (라라스윗은 이미 매핑 단계에서 제거돼 있음)"""
+    m = re.search(r"F_[IV]_([^_]+)", ad_name or "")
+    if not m:
+        return None
+    code = m.group(1).strip()
+    return _PRODUCT_CODE_MAP.get(code)
 
 def build_html(ads_data, daily_ads=None, daily_start="", daily_stop="", rankings=None):
     KST = timezone(timedelta(hours=9))
@@ -2017,18 +2051,32 @@ def notify_slack_new_fires(daily_ads):
 
     # ── 스레드 댓글 1개: 성냥불 + 불씨 상세 (모든 수신자 공통) ──
     lines = []
+    def _metric_line(a):
+        return f"　일광고비 {int(round(a['peak_daily_spend'])):,}원 · CPC {int(round(a['cpc'])):,}원 · CVR {a['cvr']:.2f}%"
+
     if new_matches:
         lines.append(f"🪵 *새 성냥불 발견!* ({len(new_matches)}건)")
         for a in new_matches:
-            lines.append(f"*{a['name']}*")
-            lines.append(f"　일광고비 {int(round(a['peak_daily_spend'])):,}원 · CPC {int(round(a['cpc'])):,}원 · CVR {a['cvr']:.2f}%")
+            mtag = '영상' if a.get('media_tag') == 'F_V' else '이미지'   # 성냥불 유형 태그
+            pname = get_product_name(a['name'])
+            if pname:
+                lines.append(f"[{mtag}] 📦 *{pname}*")   # 제품명을 소재명 위에 굵게
+                lines.append(a['name'])
+            else:
+                lines.append(f"*[{mtag}] {a['name']}*")   # 매핑 없으면 소재명 + 유형 태그
+            lines.append(_metric_line(a))
         lines.append("")
     if new_embers:
         lines.append(f"🔥 *새 불씨 발견!* ({len(new_embers)}건)")
         for a in new_embers:
             tag = a['grade'] if a.get('grade') else '영상'   # F_V 불씨는 등급 없음 → [영상]
-            lines.append(f"*[{tag}] {a['name']}*")
-            lines.append(f"　일광고비 {int(round(a['peak_daily_spend'])):,}원 · CPC {int(round(a['cpc'])):,}원 · CVR {a['cvr']:.2f}%")
+            pname = get_product_name(a['name'])
+            if pname:
+                lines.append(f"[{tag}] 📦 *{pname}*")
+                lines.append(a['name'])
+            else:
+                lines.append(f"*[{tag}] {a['name']}*")
+            lines.append(_metric_line(a))
         lines.append("")
     lines.append(f"👉 자세히 보기: {SITE_URL}")
     detail = "\n".join(lines)
