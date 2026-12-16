@@ -513,7 +513,52 @@ def _rank_entry(name, acc):
         "conversions": round(acc["purch"]),
         "media":       "video" if "F_V" in name else "image",  # F_I 릴스는 이미지로 분류(등급체계 기준)
         "product":     get_product(name),
+        # 원자료(합산 전 raw) — 최근 3/6개월 베스트에서 가중평균 재계산용
+        "_spend":      spend,
+        "_clicks":     acc["clicks"],
+        "_link":       acc["link"],
+        "_purch":      acc["purch"],
     }
+
+def _aggregate_best(month_entries):
+    """여러 달 월별 순위(ads)를 소재명으로 합산한 베스트 리스트 반환.
+    총광고비·클릭·링크·구매를 합산하고 CPC·전환률은 가중평균으로 재계산 ((가) 합산 방식)."""
+    acc = {}   # name → 합산 원자료 + 메타
+    for entry in month_entries:
+        for a in entry.get("ads", []):
+            name = a["name"]
+            cur = acc.setdefault(name, {
+                "name": name, "spend": 0.0, "clicks": 0.0, "link": 0.0, "purch": 0.0,
+                "media": a.get("media", "image"), "product": a.get("product", "기타"),
+                "image_url": "", "is_video": False, "video_url": "", "video_permalink": "",
+            })
+            cur["spend"]  += a.get("_spend",  a.get("spend", 0))
+            cur["clicks"] += a.get("_clicks", 0)
+            cur["link"]   += a.get("_link",   0)
+            cur["purch"]  += a.get("_purch",  a.get("conversions", 0))
+            # 미디어는 최신(가장 마지막으로 본) 값으로 채움 — 썸네일/영상 링크가 있는 쪽 우선
+            if a.get("image_url") and not cur["image_url"]:
+                cur["image_url"]       = a.get("image_url", "")
+                cur["is_video"]        = a.get("is_video", False)
+                cur["video_url"]       = a.get("video_url", "")
+                cur["video_permalink"] = a.get("video_permalink", "")
+    best = []
+    for c in acc.values():
+        sp, cl, lk, pu = c["spend"], c["clicks"], c["link"], c["purch"]
+        best.append({
+            "name":        c["name"],
+            "spend":       round(sp),
+            "cpc":         round(sp / cl) if cl else 0,
+            "cvr":         round(pu / lk * 100, 2) if lk else 0,
+            "conversions": round(pu),
+            "media":       c["media"],
+            "product":     c["product"],
+            "image_url":   c["image_url"],
+            "is_video":    c["is_video"],
+            "video_url":   c["video_url"],
+            "video_permalink": c["video_permalink"],
+        })
+    return best
 
 def _rank_visible_names(ads):
     """정렬(총광고비/CPC/전환률) × 유형(전체/이미지/영상) × 제품군(전체/빙과/제과)
@@ -614,9 +659,48 @@ def collect_rankings():
             a["video_url"]       = mm.get("video_url", "")
             a["video_permalink"] = mm.get("video_permalink", "")
 
+    # ── 이번 달 순위를 월별 누적 저장소에 반영 ((가): 지난 달 확정 + 이번 달 덮어쓰기) ──
+    cur_tag = _cur_month_tag()
+    monthly = upsert_monthly_ranking(month_ads, f"{m_start} ~ {m_stop}")
+    month_tags = sorted(monthly.keys(), key=month_index, reverse=True)
+
+    def _strip(ads, local_video=True):
+        # HTML로 내보낼 땐 원자료(_spend 등) 제거해 용량 절약.
+        # local_video=False면 로컬 영상 경로 제거 → 메타 링크(permalink)로만 재생(용량 관리).
+        drop = ("_spend", "_clicks", "_link", "_purch")
+        out = []
+        for a in ads:
+            d = {k: v for k, v in a.items() if k not in drop}
+            if not local_video:
+                d["video_url"] = ""
+            out.append(d)
+        return out
+
+    # 월별: 이번 달만 로컬 영상 보관, 과거 달은 메타 링크로 재생
+    months_out = {t: {"label": monthly[t]["label"],
+                      "ads": _strip(monthly[t]["ads"], local_video=(t == cur_tag))}
+                  for t in month_tags}
+
+    def _best(n):
+        tags = month_tags[:n]
+        ads = _aggregate_best([monthly[t] for t in tags])
+        for a in ads:
+            a["video_url"] = ""   # 베스트는 과거 혼합 → 로컬 영상 미참조, permalink로만 재생
+        if tags:
+            lo, hi = tags[-1], tags[0]
+            label = (f"{hi} · 소재별 합산" if lo == hi else f"{lo} ~ {hi} · 소재별 합산")
+        else:
+            label = "데이터 없음"
+        return {"label": label, "ads": ads}
+
+    print(f"  → 월별 보관 {len(month_tags)}개월({', '.join(month_tags)}) · 베스트3/6 계산 완료")
     return {
-        "month": {"label": f"{m_start} ~ {m_stop}", "ads": month_ads},
-        "week":  {"label": f"{w_start} ~ {w_stop}", "ads": week_ads},
+        "week":          {"label": f"{w_start} ~ {w_stop}", "ads": week_ads},
+        "current_month": cur_tag,
+        "month_tags":    month_tags,
+        "months":        months_out,
+        "best3":         _best(3),
+        "best6":         _best(6),
     }
 
 # ── 누적 아카이브 로드/저장 ───────────────────────────────────────────────────
@@ -631,6 +715,57 @@ def save_archive(archive):
         json.dump(archive, f, ensure_ascii=False, indent=2)
 
 # 일광고비·순위 탭 데이터 캐시 (수동 월 실행 시 재계산 생략하고 재사용)
+# 월별 순위 누적 저장 (최근 N개월 보관). 이번 달은 매 실행 덮어쓰기, 지난 달은 확정 후 고정.
+MONTHLY_RANK_FILE = "monthly_rankings.json"
+MONTHLY_RANK_KEEP = 6   # 보관·표시할 최근 개월 수 (월별 선택 범위)
+
+def load_monthly_rankings():
+    if os.path.exists(MONTHLY_RANK_FILE):
+        try:
+            with open(MONTHLY_RANK_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+def save_monthly_rankings(data):
+    try:
+        with open(MONTHLY_RANK_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except Exception as e:
+        print(f"  ⚠️  월별 순위 저장 실패: {e}")
+
+def _cur_month_tag():
+    """오늘(KST) 기준 'YY.MM' 월 태그."""
+    now = datetime.now(timezone(timedelta(hours=9)))
+    return f"{now.year % 100:02d}.{now.month:02d}"
+
+def upsert_monthly_ranking(month_ads, month_label):
+    """이번 달 순위를 monthly_rankings.json에 upsert ((가) 방식).
+    - 이번 달 칸은 매 실행 덮어쓰기(finalized=False, 진행 중이라 매일 갱신)
+    - 저장돼 있던 달 중 이번 달보다 과거인데 아직 미확정이면 월이 넘어간 것 → finalized=True로 고정
+    - 최근 MONTHLY_RANK_KEEP개월만 남기고 오래된 달 제거
+    반환: 최근 N개월 {tag: entry} (최신月부터 정렬된 OrderedDict 아님, dict)"""
+    data = load_monthly_rankings()
+    cur = _cur_month_tag()
+    cur_idx = month_index(cur)
+
+    # 1) 지난 달(미확정) 확정 고정
+    for tag, entry in data.items():
+        if month_index(tag) < cur_idx and not entry.get("finalized"):
+            entry["finalized"] = True
+            print(f"  📌 {tag} 월별 순위 확정(고정)")
+
+    # 2) 이번 달 덮어쓰기 (진행 중 → 미확정)
+    data[cur] = {"label": month_label, "finalized": False, "ads": month_ads}
+
+    # 3) 최근 N개월만 보관
+    keep_tags = sorted(data.keys(), key=month_index, reverse=True)[:MONTHLY_RANK_KEEP]
+    data = {t: data[t] for t in keep_tags}
+
+    save_monthly_rankings(data)
+    return data
+
 TABS_CACHE = "tabs_cache.json"
 
 def load_tabs_cache():
@@ -879,7 +1014,13 @@ def build_html(ads_data, daily_ads=None, daily_start="", daily_stop="", rankings
     match_vid_html = "".join(_daily_card(a) for a in match_vid)
 
     # ── 순위 데이터 (JS에서 정렬/필터/TOP20) ──
-    rankings = rankings or {"month": {"label": "", "ads": []}, "week": {"label": "", "ads": []}}
+    rankings = rankings or {"week": {"label": "", "ads": []}, "months": {}, "month_tags": [],
+                            "best3": {"label": "", "ads": []}, "best6": {"label": "", "ads": []},
+                            "current_month": ""}
+    # 월 드롭다운 옵션 (최신 월부터). 데이터 없으면 placeholder
+    r_month_tags = rankings.get("month_tags", [])
+    rank_month_options = "".join(f'<option value="{t}">{t}</option>' for t in r_month_tags) \
+                         or '<option value="">—</option>'
     rank_json = json.dumps(rankings, ensure_ascii=False)
 
     return f"""<!DOCTYPE html>
@@ -930,6 +1071,10 @@ def build_html(ads_data, daily_ads=None, daily_start="", daily_stop="", rankings
   .subsection-head.img-head {{ color:#FF9500; }}
   .subsection-head.vid-head {{ color:#5DCAA5; }}
   .dgrade-btn.disabled {{ opacity:.35; pointer-events:none; }}
+  .rank-filters {{ justify-content:space-between; align-items:center; }}
+  .rank-filter-group {{ display:flex; gap:8px; flex-wrap:wrap; align-items:center; }}
+  .rmonth-select {{ padding:6px 26px 6px 12px; }}
+  .rmonth-select.disabled {{ opacity:.35; pointer-events:none; }}
   .play-icon {{ position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); width:54px; height:54px; border-radius:50%; background:rgba(0,0,0,.55); border:2px solid rgba(255,255,255,.9); color:#fff; font-size:20px; display:flex; align-items:center; justify-content:center; padding-left:4px; pointer-events:none; transition:background .15s; }}
   .card.has-video {{ cursor:pointer; }}
   .card.has-video:hover .play-icon {{ background:rgba(0,0,0,.8); }}
@@ -1010,25 +1155,33 @@ def build_html(ads_data, daily_ads=None, daily_start="", daily_stop="", rankings
     <h2 class="section-title">🏆 광고 성과 순위 TOP 20</h2>
     <span class="section-sub" id="rankSub"></span>
   </div>
-  <div class="product-filters">
-    <span class="filter-label">기간</span>
-    <button class="filter-btn rperiod-btn active" data-period="month">월별</button>
-    <button class="filter-btn rperiod-btn" data-period="week">주별</button>
-    <div class="divider"></div>
-    <span class="filter-label">정렬</span>
-    <button class="filter-btn rmetric-btn active" data-metric="spend">총 광고비</button>
-    <button class="filter-btn rmetric-btn" data-metric="cpc">CPC</button>
-    <button class="filter-btn rmetric-btn" data-metric="cvr">전환률</button>
-    <div class="divider"></div>
-    <span class="filter-label">유형</span>
-    <button class="filter-btn rmedia-btn active" data-media="all">전체</button>
-    <button class="filter-btn rmedia-btn" data-media="image">이미지</button>
-    <button class="filter-btn rmedia-btn" data-media="video">영상</button>
-    <div class="divider"></div>
-    <span class="filter-label">제품군</span>
-    <button class="filter-btn rproduct-btn active" data-product="all">전체</button>
-    <button class="filter-btn rproduct-btn" data-product="빙과">빙과</button>
-    <button class="filter-btn rproduct-btn" data-product="제과">제과</button>
+  <div class="product-filters rank-filters">
+    <div class="rank-filter-group">
+      <span class="filter-label">기간</span>
+      <button class="filter-btn rperiod-btn" data-period="week">주별</button>
+      <button class="filter-btn rperiod-btn active" data-period="month">월별</button>
+      <select class="period-select rmonth-select" id="rMonthSelect">
+        {rank_month_options}
+      </select>
+      <button class="filter-btn rperiod-btn" data-period="best3">최근 3개월</button>
+      <button class="filter-btn rperiod-btn" data-period="best6">최근 6개월</button>
+    </div>
+    <div class="rank-filter-group">
+      <span class="filter-label">정렬</span>
+      <button class="filter-btn rmetric-btn active" data-metric="spend">총 광고비</button>
+      <button class="filter-btn rmetric-btn" data-metric="cpc">CPC</button>
+      <button class="filter-btn rmetric-btn" data-metric="cvr">전환률</button>
+      <div class="divider"></div>
+      <span class="filter-label">유형</span>
+      <button class="filter-btn rmedia-btn active" data-media="all">전체</button>
+      <button class="filter-btn rmedia-btn" data-media="image">이미지</button>
+      <button class="filter-btn rmedia-btn" data-media="video">영상</button>
+      <div class="divider"></div>
+      <span class="filter-label">제품군</span>
+      <button class="filter-btn rproduct-btn active" data-product="all">전체</button>
+      <button class="filter-btn rproduct-btn" data-product="빙과">빙과</button>
+      <button class="filter-btn rproduct-btn" data-product="제과">제과</button>
+    </div>
   </div>
   <div class="rank-table-wrap">
     <table class="rank-table">
@@ -1420,8 +1573,21 @@ def build_html(ads_data, daily_ads=None, daily_start="", daily_stop="", rankings
   const rankSub   = document.getElementById('rankSub');
   const rankEmpty = document.getElementById('rankEmpty');
   let rPeriod = 'month', rMetric = 'spend', rMedia = 'all', rProduct = 'all';
+  let rMonth = RANK_DATA.current_month || (RANK_DATA.month_tags || [])[0] || '';
+  const rMonthSelect = document.getElementById('rMonthSelect');
+  if (rMonthSelect && rMonth) rMonthSelect.value = rMonth;
   const METRIC_DESC = {{ spend: true, cvr: true, cpc: false }};  // true=내림차순, cpc는 낮을수록 위
   const fmt = n => (n || 0).toLocaleString('ko-KR');
+  function rankSource() {{
+    if (rPeriod === 'week')  return RANK_DATA.week  || {{ label: '', ads: [] }};
+    if (rPeriod === 'best3') return RANK_DATA.best3 || {{ label: '', ads: [] }};
+    if (rPeriod === 'best6') return RANK_DATA.best6 || {{ label: '', ads: [] }};
+    return (RANK_DATA.months || {{}})[rMonth] || {{ label: '', ads: [] }};  // 월별
+  }}
+  function updateMonthSelect() {{
+    // 월 드롭다운은 '월별'일 때만 활성, 그 외(주별/베스트)엔 흐리게 비활성
+    if (rMonthSelect) rMonthSelect.classList.toggle('disabled', rPeriod !== 'month');
+  }}
   function rankThumb(a) {{
     const play = a.is_video ? '<span class="pl">▶</span>' : '';
     const inner = a.image_url
@@ -1430,7 +1596,8 @@ def build_html(ads_data, daily_ads=None, daily_start="", daily_stop="", rankings
     return `<div class="rtw">${{inner}}${{play}}</div>`;
   }}
   function renderRank() {{
-    const src = RANK_DATA[rPeriod] || {{ label: '', ads: [] }};
+    updateMonthSelect();
+    const src = rankSource();
     rankSub.textContent = src.label;
     let ads = (src.ads || []).filter(a =>
       (rMedia === 'all' || a.media === rMedia) &&
@@ -1488,6 +1655,14 @@ def build_html(ads_data, daily_ads=None, daily_start="", daily_stop="", rankings
   wireRank('.rmetric-btn',  b => rMetric  = b.dataset.metric);
   wireRank('.rmedia-btn',   b => rMedia   = b.dataset.media);
   wireRank('.rproduct-btn', b => rProduct = b.dataset.product);
+  // 월 드롭다운 변경 → 자동으로 '월별' 모드로 전환하고 해당 월 표시
+  if (rMonthSelect) rMonthSelect.addEventListener('change', () => {{
+    rMonth = rMonthSelect.value;
+    rPeriod = 'month';
+    document.querySelectorAll('.rperiod-btn').forEach(b =>
+      b.classList.toggle('active', b.dataset.period === 'month'));
+    renderRank();
+  }});
   renderRank();
 </script>
 </body>
@@ -1776,10 +1951,15 @@ def cleanup_videos(merged, daily_ads=None, rankings=None):
         if a.get("is_video"):
             keep.add(safe_filename(a["name"], "daily", "mp4"))
 
-    # 순위: 이번 순위에 등장하는 영상만 유지
+    # 순위: 이번 주 + 이번 달 순위에 등장하는 영상만 로컬 유지.
+    # 과거 월/베스트 영상은 메타 링크(permalink)로 재생하므로 로컬 보관하지 않음(용량 관리).
     if rankings:
-        for key in ("month", "week"):
-            for a in rankings.get(key, {}).get("ads", []):
+        rank_lists = [rankings.get("week", {}).get("ads", [])]
+        cur = rankings.get("current_month")
+        if cur:
+            rank_lists.append(rankings.get("months", {}).get(cur, {}).get("ads", []))
+        for lst in rank_lists:
+            for a in lst:
                 if a.get("is_video"):
                     keep.add(safe_filename(a["name"], "rank", "mp4"))
 
